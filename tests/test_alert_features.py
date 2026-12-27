@@ -1,0 +1,73 @@
+"""The "you did this before" alerts, against real Postgres and the stand-in model.
+
+test_agent.py asks the real chat model for its judgement. These tests script the
+verdicts instead, so what PAM *does* with them is checked on every pull request.
+Notifications are captured instead of shown.
+"""
+
+import pytest
+
+from pam import agent, config, events, notify
+
+# The stand-in embeds words, so pages on one topic are close and topics are far apart.
+TOPICS = {
+    "vectors": "pgvector index recall latency postgres embedding search tuning ",
+    "bread": "sourdough starter flour water salt proof oven crust ",
+    "running": "marathon taper mileage race pace recovery sleep shoes ",
+    "garden": "tomato seedling compost trellis watering mulch aphid pruning ",
+    "cycling": "bicycle chain derailleur brake cassette saddle pedal spoke ",
+}
+
+
+@pytest.fixture(autouse=True)
+def default_thresholds(monkeypatch):
+    """A contributor's own .env must not change what these tests expect."""
+    for name, value in {
+        "AGENT_EXCLUDE_HOURS": 24.0, "AGENT_CANDIDATES": 5, "AGENT_JUDGE_TOP": 2,
+        "AGENT_MIN_SIMILARITY": 0.55, "NOTIFY_SCORE": 0.8, "DIGEST_SCORE": 0.5,
+        "NOTIFY_COOLDOWN_MIN": 20.0, "AUTOTUNE": True, "TUNE_EVERY_RATINGS": 3,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+
+
+@pytest.fixture
+def popups(monkeypatch):
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(args)
+        return "C-test", f"ts-{len(calls)}"  # as if posted to Slack, so it can be rated
+
+    monkeypatch.setattr(notify, "suggestion", capture)
+    return calls
+
+
+def add(conn, topic, name, hours_ago=0):
+    r = events.store_event(conn, "browser", f"https://example.com/{name}", name, TOPICS[topic] * 6)
+    assert r.status == "stored", r
+    if hours_ago:
+        conn.execute("UPDATE events SET created_at = now() - make_interval(hours => %s) WHERE id = %s",
+                     (hours_ago, r.id))
+    return r.id
+
+
+def verdict(score, useful=True):
+    return {"useful": useful, "score": score, "reason": f"Scripted verdict {score}"}
+
+
+def judged(model):
+    """How many times the chat model was asked."""
+    return sum(path == "/v1/chat/completions" for path, _ in model.requests)
+
+
+def test_strong_match_pops_up_and_is_never_suggested_twice(clean_db, fake_model, popups):
+    past = add(clean_db, "vectors", "old-vectors", hours_ago=72)
+    fake_model.queue_chat(verdict(0.9))
+
+    first = agent.process_event(clean_db, add(clean_db, "vectors", "new-vectors"))
+    assert (first.decision, first.past.id) == ("notify", past)
+    assert len(popups) == 1 and popups[0][0] == first.suggestion_id
+
+    again = agent.process_event(clean_db, add(clean_db, "vectors", "vectors-again"))
+    assert (again.decision, again.past) == ("drop", None)
+    assert len(popups) == 1 and judged(fake_model) == 1
