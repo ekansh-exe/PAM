@@ -5,9 +5,12 @@ verdicts instead, so what PAM *does* with them is checked on every pull request.
 Notifications are captured instead of shown.
 """
 
+import logging
+import queue
+
 import pytest
 
-from pam import agent, config, digest, events, notify, slack_bot, tuning
+from pam import agent, config, db, digest, events, notify, slack_bot, tuning, worker
 
 # The stand-in embeds words, so pages on one topic are close and topics are far apart.
 TOPICS = {
@@ -27,7 +30,7 @@ def default_thresholds(monkeypatch):
     for name, value in {
         "AGENT_EXCLUDE_HOURS": 24.0, "AGENT_CANDIDATES": 5, "AGENT_JUDGE_TOP": 2,
         "AGENT_MIN_SIMILARITY": 0.55, "NOTIFY_SCORE": 0.8, "DIGEST_SCORE": 0.5,
-        "NOTIFY_COOLDOWN_MIN": 20.0, "AUTOTUNE": True, "TUNE_EVERY_RATINGS": 3,
+        "NOTIFY_COOLDOWN_MIN": 20.0, "AUTOTUNE": True, "TUNE_EVERY_RATINGS": 3, "AGENT_ENABLED": True,
     }.items():
         monkeypatch.setattr(config, name, value)
 
@@ -157,3 +160,33 @@ def test_ratings_are_saved_and_move_the_next_decision(
 
     fake_model.queue_chat(verdict(next_score))
     assert agent.process_event(clean_db, event).decision == after
+
+
+class QueueDrained(BaseException):
+    """Ends the worker's endless loop. Not an Exception, so the worker can't swallow it."""
+
+
+class DrainingQueue(queue.Queue):
+    def get(self):
+        if self.empty():
+            raise QueueDrained
+        return super().get()
+
+
+def test_worker_carries_on_after_an_unusable_model_reply(clean_db, fake_model, popups, monkeypatch, caplog):
+    add(clean_db, "vectors", "old-vectors", hours_ago=72)
+    bad = add(clean_db, "vectors", "first-vectors")
+    good = add(clean_db, "vectors", "second-vectors")
+    fake_model.queue_chat("not json", {"useful": "maybe"}, verdict(0.9))  # the first call and its retry fail
+
+    pending = DrainingQueue()
+    monkeypatch.setattr(worker, "_queue", pending)
+    monkeypatch.setattr(db, "connect", lambda: clean_db)
+    worker.submit(bad)
+    worker.submit(good)
+    with caplog.at_level(logging.ERROR, logger="pam.worker"), pytest.raises(QueueDrained):
+        worker._loop()
+
+    assert f"agent failed on event #{bad}" in caplog.text
+    assert clean_db.execute("SELECT event_id, decision FROM suggestions").fetchall() == [(good, "notify")]
+    assert len(popups) == 1 and judged(fake_model) == 3
