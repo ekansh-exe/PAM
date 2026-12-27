@@ -7,7 +7,7 @@ Notifications are captured instead of shown.
 
 import pytest
 
-from pam import agent, config, digest, events, notify
+from pam import agent, config, digest, events, notify, slack_bot, tuning
 
 # The stand-in embeds words, so pages on one topic are close and topics are far apart.
 TOPICS = {
@@ -16,6 +16,8 @@ TOPICS = {
     "running": "marathon taper mileage race pace recovery sleep shoes ",
     "garden": "tomato seedling compost trellis watering mulch aphid pruning ",
     "cycling": "bicycle chain derailleur brake cassette saddle pedal spoke ",
+    "knitting": "yarn needle stitch gauge purl cardigan ribbing swatch ",
+    "astronomy": "telescope eyepiece nebula aperture collimation planet galaxy tripod ",
 }
 
 
@@ -122,3 +124,36 @@ def test_medium_score_goes_to_the_digest_which_is_sent_once(clean_db, fake_model
     assert digest.send(clean_db) == 1
     assert digest.send(clean_db) == 0
     assert [[item["suggestion_id"] for item in batch] for batch in sent] == [[out.suggestion_id]]
+
+
+@pytest.mark.parametrize("vote, notify_score, next_score, before, after", [
+    (-1, 0.85, 0.82, "notify", "digest"),  # 👎: stricter
+    (1, 0.75, 0.77, "digest", "notify"),   # 👍: looser
+])
+def test_ratings_are_saved_and_move_the_next_decision(
+        clean_db, fake_model, popups, monkeypatch, vote, notify_score, next_score, before, after):
+    notes = []
+    monkeypatch.setattr(notify, "note", notes.append)
+    monkeypatch.setattr(config, "NOTIFY_COOLDOWN_MIN", 0.0)  # so every strong match can be rated as a pop-up
+    for topic in TOPICS:
+        add(clean_db, topic, f"old-{topic}", hours_ago=72)
+    *rated, last = TOPICS
+    for topic in rated:  # six: it looks every third rating and needs four to act
+        assert agent.process_event(clean_db, add(clean_db, topic, f"new-{topic}")).decision == "notify"
+    event = add(clean_db, last, f"new-{last}")
+
+    # The same verdict before any rating, on a copy of the event that is then rolled back.
+    with clean_db.transaction(force_rollback=True):
+        fake_model.queue_chat(verdict(next_score))
+        assert agent.process_event(clean_db, event, send=False).decision == before
+
+    for n in range(1, len(rated) + 1):
+        assert len(slack_bot.rate_message(clean_db, "C-test", f"ts-{n}", vote)) == 1
+
+    saved = clean_db.execute("SELECT feedback FROM suggestions WHERE feedback IS NOT NULL").fetchall()
+    assert saved == [(vote,)] * len(rated)
+    assert tuning.current(clean_db).notify_score == pytest.approx(notify_score)
+    assert len(notes) == 1
+
+    fake_model.queue_chat(verdict(next_score))
+    assert agent.process_event(clean_db, event).decision == after
