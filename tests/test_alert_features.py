@@ -7,7 +7,7 @@ Notifications are captured instead of shown.
 
 import pytest
 
-from pam import agent, config, events, notify
+from pam import agent, config, digest, events, notify
 
 # The stand-in embeds words, so pages on one topic are close and topics are far apart.
 TOPICS = {
@@ -86,3 +86,39 @@ def test_only_pages_older_than_a_day_count_as_before(clean_db, fake_model, popup
     out = agent.process_event(clean_db, add(clean_db, "vectors", "new-vectors"))
     assert out.decision == decision
     assert len(popups) == judged(fake_model) == (decision == "notify")
+
+
+def test_second_strong_match_within_the_cooldown_goes_to_the_digest(clean_db, fake_model, popups):
+    for topic in ("vectors", "bread", "running"):
+        add(clean_db, topic, f"old-{topic}", hours_ago=72)
+
+    def see(topic):
+        return agent.process_event(clean_db, add(clean_db, topic, f"new-{topic}"))
+
+    def age_popups(minutes):
+        clean_db.execute("UPDATE suggestions SET created_at = now() - make_interval(mins => %s) "
+                         "WHERE decision = 'notify'", (minutes,))
+
+    assert see("vectors").decision == "notify"
+    age_popups(19)
+    second = see("bread")
+    assert second.decision == "digest" and "pop-up was shown" in second.why
+    assert len(popups) == 1
+
+    age_popups(21)
+    assert see("running").decision == "notify"
+    assert len(popups) == 2
+
+
+def test_medium_score_goes_to_the_digest_which_is_sent_once(clean_db, fake_model, popups, monkeypatch):
+    sent = []
+    monkeypatch.setattr(notify, "digest", sent.append)
+    add(clean_db, "vectors", "old-vectors", hours_ago=72)
+    fake_model.queue_chat(verdict(0.6))
+
+    out = agent.process_event(clean_db, add(clean_db, "vectors", "new-vectors"))
+    assert out.decision == "digest" and popups == []
+
+    assert digest.send(clean_db) == 1
+    assert digest.send(clean_db) == 0
+    assert [[item["suggestion_id"] for item in batch] for batch in sent] == [[out.suggestion_id]]
