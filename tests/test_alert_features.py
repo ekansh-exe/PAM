@@ -71,3 +71,18 @@ def test_strong_match_pops_up_and_is_never_suggested_twice(clean_db, fake_model,
     again = agent.process_event(clean_db, add(clean_db, "vectors", "vectors-again"))
     assert (again.decision, again.past) == ("drop", None)
     assert len(popups) == 1 and judged(fake_model) == 1
+
+
+def test_unrelated_page_is_dropped_without_asking_the_model(clean_db, fake_model, popups):
+    add(clean_db, "vectors", "old-vectors", hours_ago=72)
+    out = agent.process_event(clean_db, add(clean_db, "bread", "bread"))
+    assert (out.decision, out.why) == ("drop", "no similar past items")
+    assert popups == [] and judged(fake_model) == 0
+
+
+@pytest.mark.parametrize("hours_ago, decision", [(23, "drop"), (25, "notify")])
+def test_only_pages_older_than_a_day_count_as_before(clean_db, fake_model, popups, hours_ago, decision):
+    add(clean_db, "vectors", "earlier-vectors", hours_ago=hours_ago)
+    out = agent.process_event(clean_db, add(clean_db, "vectors", "new-vectors"))
+    assert out.decision == decision
+    assert len(popups) == judged(fake_model) == (decision == "notify")
